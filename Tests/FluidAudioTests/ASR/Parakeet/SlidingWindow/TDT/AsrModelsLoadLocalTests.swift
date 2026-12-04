@@ -6,6 +6,8 @@ import XCTest
 @testable import FluidAudio
 
 /// Records every request that reaches a globally registered URLProtocol and fails it.
+/// Global registration only covers `URLSession.shared`: `DownloadUtils.sharedSession` and its
+/// per-download sessions are built from `URLSessionConfiguration.default` and are NOT covered.
 private final class RecordingURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var recorded: [String] = []
@@ -41,14 +43,21 @@ private final class RecordingURLProtocol: URLProtocol, @unchecked Sendable {
 final class AsrModelsLoadLocalTests: XCTestCase {
 
     private var tempDirs: [URL] = []
+    private var previousEnforceOffline = false
 
     override func setUp() {
         super.setUp()
+        // Tripwire only: if loadLocal regressed into a DownloadUtils fallback, that path throws
+        // OfflineError (failing the specific error assertions below) instead of downloading.
+        // The enforceOffline-independent proof of "no network" is the OS-sandboxed real runs.
+        previousEnforceOffline = DownloadUtils.enforceOffline
+        DownloadUtils.enforceOffline = true
         RecordingURLProtocol.reset()
         URLProtocol.registerClass(RecordingURLProtocol.self)
     }
 
     override func tearDown() {
+        DownloadUtils.enforceOffline = previousEnforceOffline
         URLProtocol.unregisterClass(RecordingURLProtocol.self)
         for dir in tempDirs {
             try? FileManager.default.removeItem(at: dir)
@@ -89,17 +98,19 @@ final class AsrModelsLoadLocalTests: XCTestCase {
         return try JSONSerialization.data(withJSONObject: dict)
     }
 
-    /// Sorted entries: relative path, kind, size and SHA-256 of every file and directory.
+    /// Sorted entries: relative path, kind, size and SHA-256 of every file, directory and symlink.
     private func snapshot(of dir: URL) throws -> [String] {
         let fm = FileManager.default
-        let root = dir.resolvingSymlinksInPath().path
+        let root = dir.standardizedFileURL.path
         var entries: [String] = ["./|dir"]
-        guard let walker = fm.enumerator(at: dir, includingPropertiesForKeys: nil) else { return entries }
+        guard let walker = fm.enumerator(at: dir, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+        else { return entries }
         for case let url as URL in walker {
-            let rel = String(url.resolvingSymlinksInPath().path.dropFirst(root.count + 1))
-            var isDir: ObjCBool = false
-            fm.fileExists(atPath: url.path, isDirectory: &isDir)
-            if isDir.boolValue {
+            let rel = String(url.standardizedFileURL.path.dropFirst(root.count + 1))
+            let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+            if values.isSymbolicLink == true {
+                entries.append("\(rel)|link|\(try fm.destinationOfSymbolicLink(atPath: url.path))")
+            } else if values.isDirectory == true {
                 entries.append("\(rel)|dir")
             } else {
                 let data = try Data(contentsOf: url)
@@ -110,7 +121,7 @@ final class AsrModelsLoadLocalTests: XCTestCase {
         return entries.sorted()
     }
 
-    /// Asserts `loadLocal` throws, leaves `dir` byte-identical and issues no network request.
+    /// Asserts `loadLocal` throws, leaves `dir` byte-identical and issues no request on `URLSession.shared`.
     private func assertLoadLocalFailsCleanly(
         in dir: URL,
         verify: (Error) -> Void,
@@ -120,10 +131,10 @@ final class AsrModelsLoadLocalTests: XCTestCase {
         let before = try snapshot(of: dir)
         XCTAssertThrowsError(try AsrModels.loadLocal(from: dir), file: file, line: line) { verify($0) }
         XCTAssertEqual(try snapshot(of: dir), before, "directory was modified", file: file, line: line)
-        XCTAssertEqual(RecordingURLProtocol.requests, [], "network requests were made", file: file, line: line)
+        XCTAssertEqual(RecordingURLProtocol.requests, [], "requests were made on URLSession.shared", file: file, line: line)
     }
 
-    // MARK: - Network proof sanity
+    // MARK: - Recording-protocol sanity (covers URLSession.shared only; DownloadUtils sessions are not covered)
 
     func testRecordingProtocolSeesSharedSessionRequests() async {
         let url = URL(string: "https://127.0.0.1:9/probe")!
@@ -241,6 +252,6 @@ final class AsrModelsLoadLocalTests: XCTestCase {
         _ = try await manager.transcribe(samples, decoderState: &state)
 
         XCTAssertEqual(try snapshot(of: dir), before, "directory was modified")
-        XCTAssertEqual(RecordingURLProtocol.requests, [], "network requests were made")
+        XCTAssertEqual(RecordingURLProtocol.requests, [], "requests were made on URLSession.shared")
     }
 }

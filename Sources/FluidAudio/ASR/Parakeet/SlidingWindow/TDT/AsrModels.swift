@@ -426,11 +426,18 @@ extension AsrModels {
             }
         }
 
+        func model(_ name: String) throws -> MLModel {
+            guard let model = loaded[name] else {
+                throw AsrModelsError.loadingFailed("Failed to load \(name) at \(directory.appendingPathComponent(name).path)")
+            }
+            return model
+        }
+
         return AsrModels(
-            encoder: version.hasFusedEncoder ? nil : loaded[fileNames.encoder],
-            preprocessor: loaded[Names.preprocessorFile]!,
-            decoder: loaded[fileNames.decoder]!,
-            joint: loaded[fileNames.joint]!,
+            encoder: version.hasFusedEncoder ? nil : try model(fileNames.encoder),
+            preprocessor: try model(Names.preprocessorFile),
+            decoder: try model(fileNames.decoder),
+            joint: try model(fileNames.joint),
             ctcHead: ctcHeadModel,
             configuration: config,
             vocabulary: vocabulary,
@@ -438,6 +445,8 @@ extension AsrModels {
         )
     }
 
+    /// Intentionally duplicates `loadVocabulary`'s parsing (which resolves a repo path and keeps its
+    /// existing error strings); mirrors upstream `parseVocabulary(at:)` for an easy rebase.
     private static func parseLocalVocabulary(at url: URL, version: AsrModelVersion) throws -> [Int: String] {
         let json: Any
         do {
