@@ -83,6 +83,14 @@ struct ManualLoader {
 }
 ```
 
+### Loading from an arbitrary directory (`loadLocal`)
+
+`AsrModels.load(from:)` resolves the repo folder from the *parent* of the directory you pass and downloads missing or failing components. When the directory must be used exactly as given, call the synchronous `AsrModels.loadLocal(from:version:configuration:encoderPrecision:encoderComputeUnits:)`. It never touches the network, never creates, deletes or modifies anything in the directory, and throws if a component, the vocabulary, or a CoreML bundle is missing or invalid. The directory must contain the `.mlmodelc` bundles and `parakeet_vocab.json` directly.
+
+```swift
+let models = try AsrModels.loadLocal(from: URL(fileURLWithPath: "/opt/models/any-name", isDirectory: true))
+```
+
 ### Switching versions at runtime
 
 Pass `.v2` for the English-only repo:

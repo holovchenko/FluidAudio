@@ -363,6 +363,110 @@ extension AsrModels {
         return asrModels
     }
 
+    /// Load compiled models from exactly `directory`, without any network access.
+    ///
+    /// Unlike ``load(from:configuration:version:encoderPrecision:encoderComputeUnits:progressHandler:)``,
+    /// the directory is used as given (no parent/leaf-name substitution), nothing is downloaded,
+    /// and nothing in the directory is created, deleted or modified: any problem (missing
+    /// component or vocabulary, unparsable vocabulary, CoreML load failure) is thrown.
+    /// The directory must contain the version's `.mlmodelc` components and the vocabulary JSON.
+    /// Per-component compute units match `load`.
+    public static func loadLocal(
+        from directory: URL,
+        version: AsrModelVersion = .v3,
+        configuration: MLModelConfiguration? = nil,
+        encoderPrecision: ParakeetEncoderPrecision = .int8,
+        encoderComputeUnits: MLComputeUnits? = nil
+    ) throws -> AsrModels {
+        let config = configuration ?? defaultConfiguration()
+        let fileNames = getModelFileNames(version: version, encoderPrecision: encoderPrecision)
+
+        var components = createModelSpecs(
+            using: config, version: version, encoderPrecision: encoderPrecision,
+            encoderComputeUnits: encoderComputeUnits
+        ).map { (fileName: $0.fileName, units: $0.computeUnits) }
+        components.append((fileName: fileNames.decoder, units: config.computeUnits))
+        components.append((fileName: fileNames.joint, units: config.computeUnits))
+
+        let fileManager = FileManager.default
+        for name in components.map(\.fileName) + [fileNames.vocabulary] {
+            let url = directory.appendingPathComponent(name)
+            guard fileManager.fileExists(atPath: url.path) else {
+                throw AsrModelsError.modelNotFound(name, url)
+            }
+        }
+
+        let vocabularyURL = directory.appendingPathComponent(fileNames.vocabulary)
+        let vocabulary = try parseLocalVocabulary(at: vocabularyURL, version: version)
+
+        var loaded: [String: MLModel] = [:]
+        for (name, units) in components {
+            let url = directory.appendingPathComponent(name)
+            let modelConfig = MLModelConfiguration()
+            modelConfig.computeUnits = units
+            modelConfig.allowLowPrecisionAccumulationOnGPU = true
+            do {
+                loaded[name] = try MLModel(contentsOf: url, configuration: modelConfig)
+            } catch {
+                throw AsrModelsError.loadingFailed(
+                    "Failed to load \(name) at \(url.path): \(error.localizedDescription)")
+            }
+        }
+
+        var ctcHeadModel: MLModel?
+        let ctcHeadURL = directory.appendingPathComponent(Names.ctcHeadFile)
+        if version == .tdtCtc110m, fileManager.fileExists(atPath: ctcHeadURL.path) {
+            let ctcConfig = MLModelConfiguration()
+            ctcConfig.computeUnits = config.computeUnits
+            do {
+                ctcHeadModel = try MLModel(contentsOf: ctcHeadURL, configuration: ctcConfig)
+            } catch {
+                throw AsrModelsError.loadingFailed(
+                    "Failed to load \(Names.ctcHeadFile) at \(ctcHeadURL.path): \(error.localizedDescription)")
+            }
+        }
+
+        return AsrModels(
+            encoder: version.hasFusedEncoder ? nil : loaded[fileNames.encoder],
+            preprocessor: loaded[Names.preprocessorFile]!,
+            decoder: loaded[fileNames.decoder]!,
+            joint: loaded[fileNames.joint]!,
+            ctcHead: ctcHeadModel,
+            configuration: config,
+            vocabulary: vocabulary,
+            version: version
+        )
+    }
+
+    private static func parseLocalVocabulary(at url: URL, version: AsrModelVersion) throws -> [Int: String] {
+        let json: Any
+        do {
+            json = try JSONSerialization.jsonObject(with: try Data(contentsOf: url))
+        } catch {
+            throw AsrModelsError.loadingFailed(
+                "Vocabulary \(url.lastPathComponent) at \(url.path) is unreadable: \(error.localizedDescription)")
+        }
+
+        var vocabulary: [Int: String] = [:]
+        if let jsonArray = json as? [String] {
+            for (index, token) in jsonArray.enumerated() { vocabulary[index] = token }
+        } else if let jsonDict = json as? [String: String] {
+            for (key, value) in jsonDict {
+                if let tokenId = Int(key) { vocabulary[tokenId] = value }
+            }
+        } else {
+            throw AsrModelsError.loadingFailed(
+                "Vocabulary \(url.lastPathComponent) at \(url.path) has unexpected format")
+        }
+
+        guard (0..<version.blankId).allSatisfy({ vocabulary[$0] != nil }) else {
+            throw AsrModelsError.loadingFailed(
+                "Vocabulary \(url.lastPathComponent) at \(url.path) is missing tokens below the blank ID \(version.blankId)"
+            )
+        }
+        return vocabulary
+    }
+
     private static func loadVocabulary(from directory: URL, version: AsrModelVersion) throws -> [Int: String] {
         let vocabularyFileName = getModelFileNames(version: version, encoderPrecision: .int8).vocabulary
         let vocabPath = repoPath(from: directory, version: version).appendingPathComponent(vocabularyFileName)
